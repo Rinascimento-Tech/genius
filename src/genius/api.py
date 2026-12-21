@@ -18,6 +18,7 @@ from starlette.routing import Mount, Route
 from .db import DEFAULT_DB_PATH, GeniusDB
 from .engine import GeniusEngine
 from .omnesis import OmnesisBridge
+from .turn import run_turn
 
 
 def _parse_tz_offset(raw: object) -> int:
@@ -233,6 +234,38 @@ def create_app(db_path: Path | str | None = None, omnesis: OmnesisBridge | None 
         day = qp.get("day") or None
         return JSONResponse(engine.forget_day(day, tz_offset_minutes=tz_offset))
 
+    async def post_turn(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or not str(body.get("text") or "").strip():
+                return JSONResponse({"error": "text is required"}, status_code=400)
+            lat = _parse_opt_float(body.get("latitude"), "latitude")
+            lon = _parse_opt_float(body.get("longitude"), "longitude")
+            tz_offset = _parse_tz_offset(body.get("tz_offset_minutes", 0))
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
+            res = await anyio.to_thread.run_sync(
+                functools.partial(
+                    run_turn,
+                    engine,
+                    text=str(body["text"]).strip(),
+                    device_id=str(body.get("device_id") or "unknown"),
+                    device_kind=str(body.get("device_kind") or "mobile"),
+                    locale=str(body.get("locale") or "it-IT"),
+                    current_place=str(body["place"]) if body.get("place") else None,
+                    wifi_ssid=str(body["wifi_ssid"]) if body.get("wifi_ssid") else None,
+                    latitude=lat,
+                    longitude=lon,
+                    tz_offset_minutes=tz_offset,
+                )
+            )
+            return JSONResponse(res)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"error": f"turn failed: {type(exc).__name__}"}, status_code=502)
+
     async def export_ep(_: Request) -> JSONResponse:
         return JSONResponse(engine.export_all())
 
@@ -245,6 +278,7 @@ def create_app(db_path: Path | str | None = None, omnesis: OmnesisBridge | None 
         Route("/health", health, methods=["GET"]),
         Route("/genius/events", post_events, methods=["POST"]),
         Route("/genius/context", get_context_ep, methods=["GET"]),
+        Route("/genius/turn", post_turn, methods=["POST"]),
         Route("/genius/distill", post_distill, methods=["POST"]),
         Route("/genius/places", places_ep, methods=["GET", "POST"]),
         Route("/genius/services", services_ep, methods=["GET", "POST"]),
