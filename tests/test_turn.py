@@ -7,7 +7,7 @@ import httpx
 
 from genius.db import GeniusDB
 from genius.engine import GeniusEngine
-from genius.turn import run_turn
+from genius.turn import ToolRegistryCache, run_turn
 
 
 def test_run_turn_orchestrates_mcp_tool_and_records_memory(tmp_path: Path):
@@ -114,3 +114,150 @@ def test_run_turn_orchestrates_mcp_tool_and_records_memory(tmp_path: Path):
     turns = db.list_events(kind="voice_turn")
     assert len(turns) == 1
     assert turns[0]["payload"]["assistant_text"] == "Prendi avocado e banane."
+
+
+
+def _fake_ha_tools() -> list[dict]:
+    base = [
+        {"name": "homeassistant__GetLiveContext", "description": "Get context", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "intent__HassTurnOn", "description": "Turn on", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "intent__HassTurnOff", "description": "Turn off", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "light__HassLightSet", "description": "Set light", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "intent_script__TurnOffAllLights", "description": "Off all", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "climate__HassClimateSetTemperature", "description": "Set temp", "inputSchema": {"type": "object", "properties": {}}},
+    ]
+    for i in range(10):
+        base.append({"name": f"extra__Tool{i}", "description": "Extra", "inputSchema": {"type": "object", "properties": {}}})
+    return base
+
+
+def test_fast_path_and_tool_cache_for_home_assistant(tmp_path: Path):
+    db = GeniusDB(tmp_path / "ha.db")
+    db.upsert_service(
+        service_id="ha-mcp",
+        name="Home Assistant",
+        url="https://ha.local/api/mcp",
+        domains=["home"],
+        places=["Casa"],
+    )
+    db.upsert_service(
+        service_id="spesa-mcp",
+        name="Spesa",
+        url="https://spesa.local/mcp",
+        domains=["shopping"],
+        places=["Casa"],
+    )
+    engine = GeniusEngine(db)
+    cache = ToolRegistryCache(ttl_seconds=300.0)
+
+    counts = {"tools_list": 0, "llm": 0, "spesa": 0, "turn_off_args": None, "llm_tool_count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://spesa.local/mcp":
+            counts["spesa"] += 1
+            raise AssertionError("spesa-mcp should not be contacted for home light commands")
+        if str(request.url) == "https://ha.local/api/mcp":
+            if request.method == "DELETE":
+                return httpx.Response(200)
+            body = json.loads(request.content.decode())
+            method = body.get("method")
+            if method == "initialize":
+                return httpx.Response(200, headers={"Mcp-Session-Id": "ha-1"}, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+            if method == "notifications/initialized":
+                return httpx.Response(202)
+            if method == "tools/list":
+                counts["tools_list"] += 1
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _fake_ha_tools()}})
+            if method == "tools/call":
+                tname = body["params"]["name"]
+                if tname == "homeassistant__GetLiveContext":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": '{"result": "- names: Office-Light\\n  areas: ufficio\\n- names: Living\\n  areas: salotto"}',
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                if tname == "intent__HassTurnOff":
+                    counts["turn_off_args"] = body["params"]["arguments"]
+                    return httpx.Response(
+                        200,
+                        json={"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": '{"success": true}'}]}},
+                    )
+                if tname == "light__HassLightSet":
+                    return httpx.Response(
+                        200,
+                        json={"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": '{"success": true}'}]}},
+                    )
+        if str(request.url) == "https://llm.local/v1/chat/completions":
+            counts["llm"] += 1
+            body = json.loads(request.content.decode())
+            counts["llm_tool_count"] = len(body.get("tools") or [])
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_light",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "light__HassLightSet",
+                                            "arguments": '{"area":"salotto","brightness":30}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    # 1. Unambiguous light command -> zero-LLM fast-path!
+    res1 = run_turn(
+        engine,
+        text="Spegni la luce in ufficio per favore",
+        current_place="Casa",
+        llm_url="https://llm.local/v1",
+        llm_model="test-model",
+        http_client=client,
+        tool_cache=cache,
+    )
+    assert res1["fast_path"] is True
+    assert res1["speech"] == "Ho spento la luce in ufficio."
+    assert res1["tools_used"] == ["intent__HassTurnOff"]
+    assert counts["turn_off_args"] == {"area": "ufficio", "domain": ["light"]}
+    assert counts["llm"] == 0
+    assert counts["spesa"] == 0
+    assert counts["tools_list"] == 1
+
+    # 2. Complex light command -> uses cached tools (0 tools/list), pruned to 5 tools, skips 2nd LLM roundtrip!
+    res2 = run_turn(
+        engine,
+        text="Metti la luce in salotto al 30 percento",
+        current_place="Casa",
+        llm_url="https://llm.local/v1",
+        llm_model="test-model",
+        http_client=client,
+        tool_cache=cache,
+    )
+    assert res2["fast_path"] is False
+    assert res2["speech"] == "Fatto, ho regolato la luce in salotto."
+    assert counts["tools_list"] == 1  # served from cache!
+    assert counts["llm"] == 1  # only 1 LLM roundtrip (post-action fast-path skipped the 2nd!)
+    assert counts["llm_tool_count"] == 5  # pruned from 16 tools to HA_LIGHT_SWITCH_TOOLS

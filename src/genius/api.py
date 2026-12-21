@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
+import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
@@ -18,7 +19,7 @@ from starlette.routing import Mount, Route
 from .db import DEFAULT_DB_PATH, GeniusDB
 from .engine import GeniusEngine
 from .omnesis import OmnesisBridge
-from .turn import run_turn
+from .turn import ToolRegistryCache, run_turn
 
 
 def _parse_tz_offset(raw: object) -> int:
@@ -105,6 +106,8 @@ def create_mcp_server(engine: GeniusEngine) -> MCPServer:
 def create_app(db_path: Path | str | None = None, omnesis: OmnesisBridge | None = None) -> Starlette:
     db = GeniusDB(db_path or DEFAULT_DB_PATH)
     engine = GeniusEngine(db, omnesis=omnesis)
+    tool_cache = ToolRegistryCache()
+    http_holder: dict[str, httpx.Client | None] = {"client": None}
     mcp = create_mcp_server(engine)
     mcp_app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
@@ -213,6 +216,7 @@ def create_app(db_path: Path | str | None = None, omnesis: OmnesisBridge | None 
             places=places,
             enabled=bool(body.get("enabled", True)),
         )
+        tool_cache.invalidate(str(body["id"]))
         return JSONResponse(saved)
 
     async def privacy_pause(request: Request) -> JSONResponse:
@@ -259,6 +263,8 @@ def create_app(db_path: Path | str | None = None, omnesis: OmnesisBridge | None 
                     latitude=lat,
                     longitude=lon,
                     tz_offset_minutes=tz_offset,
+                    http_client=http_holder["client"],
+                    tool_cache=tool_cache,
                 )
             )
             return JSONResponse(res)
@@ -272,8 +278,17 @@ def create_app(db_path: Path | str | None = None, omnesis: OmnesisBridge | None 
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        async with mcp_app.router.lifespan_context(mcp_app):
-            yield
+        client = httpx.Client(
+            timeout=httpx.Timeout(45.0, connect=5.0),
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+        http_holder["client"] = client
+        try:
+            async with mcp_app.router.lifespan_context(mcp_app):
+                yield
+        finally:
+            http_holder["client"] = None
+            client.close()
 
     routes = [
         Route("/health", health, methods=["GET"]),
