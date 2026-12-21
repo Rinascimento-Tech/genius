@@ -208,6 +208,7 @@ def create_app(db_path: Path | str | None = None, omnesis: OmnesisBridge | None 
             service_id=str(body["id"]),
             name=str(body["name"]),
             url=str(body["url"]),
+            token=str(body["token"]) if body.get("token") else None,
             domains=domains,
             places=places,
             enabled=bool(body.get("enabled", True)),

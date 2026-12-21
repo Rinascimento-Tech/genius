@@ -230,9 +230,12 @@ def run_turn(
     tools_used: list[str] = []
 
     try:
-        # 1. Connect to selected MCP services for this place + query
+        # 1. Connect to selected MCP services for this place + query (load tokens internally)
+        token_by_id = {
+            s["id"]: s.get("token") for s in engine.db.list_services(enabled_only=True, include_token=True)
+        }
         for idx, svc in enumerate(ctx["active_services"], start=1):
-            sess = McpHttpSession(client, svc["url"])
+            sess = McpHttpSession(client, svc["url"], token=token_by_id.get(svc["id"]))
             if not sess.initialize():
                 continue
             open_sessions.append(sess)

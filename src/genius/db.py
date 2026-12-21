@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS services (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     url TEXT NOT NULL,
+    token TEXT,
     domains_json TEXT NOT NULL DEFAULT '[]',
     places_json TEXT NOT NULL DEFAULT '[]',
     enabled INTEGER NOT NULL DEFAULT 1,
@@ -113,6 +114,10 @@ class GeniusDB:
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Lightweight migration for existing databases created before services.token existed
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(services)").fetchall()}
+            if "token" not in cols:
+                conn.execute("ALTER TABLE services ADD COLUMN token TEXT")
 
     # --- Settings (quiet hours, privacy pause) ---
 
@@ -291,6 +296,7 @@ class GeniusDB:
         service_id: str,
         name: str,
         url: str,
+        token: str | None = None,
         domains: list[str] | None = None,
         places: list[str] | None = None,
         enabled: bool = True,
@@ -298,11 +304,12 @@ class GeniusDB:
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO services (id, name, url, domains_json, places_json, enabled, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO services (id, name, url, token, domains_json, places_json, enabled, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     url = excluded.url,
+                    token = COALESCE(excluded.token, services.token),
                     domains_json = excluded.domains_json,
                     places_json = excluded.places_json,
                     enabled = excluded.enabled,
@@ -312,6 +319,7 @@ class GeniusDB:
                     service_id,
                     name.strip(),
                     url.strip(),
+                    token.strip() if token else None,
                     json.dumps(domains or []),
                     json.dumps(places or []),
                     1 if enabled else 0,
@@ -319,18 +327,22 @@ class GeniusDB:
                 ),
             )
             row = conn.execute("SELECT * FROM services WHERE id = ?", (service_id,)).fetchone()
-            return self._decode_service(dict(row))
+            return self._decode_service(dict(row), include_token=False)
 
-    def list_services(self, *, enabled_only: bool = False) -> list[dict]:
+    def list_services(self, *, enabled_only: bool = False, include_token: bool = False) -> list[dict]:
         sql = "SELECT * FROM services WHERE enabled = 1 ORDER BY name" if enabled_only else "SELECT * FROM services ORDER BY name"
         with self.connect() as conn:
-            return [self._decode_service(dict(r)) for r in conn.execute(sql).fetchall()]
+            return [self._decode_service(dict(r), include_token=include_token) for r in conn.execute(sql).fetchall()]
 
     @staticmethod
-    def _decode_service(row: dict) -> dict:
+    def _decode_service(row: dict, *, include_token: bool = False) -> dict:
         row["domains"] = json.loads(row.pop("domains_json", "[]"))
         row["places"] = json.loads(row.pop("places_json", "[]"))
         row["enabled"] = bool(row["enabled"])
+        raw_token = row.pop("token", None)
+        row["has_token"] = bool(raw_token)
+        if include_token:
+            row["token"] = raw_token
         return row
 
     # --- Daily Summaries ---
