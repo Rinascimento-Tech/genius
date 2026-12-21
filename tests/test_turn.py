@@ -107,6 +107,8 @@ def test_run_turn_orchestrates_mcp_tool_and_records_memory(tmp_path: Path):
     assert res["place"] == "Coop"
     assert res["services_queried"] == ["spesa-mcp"]
     assert res["tools_used"] == ["plan_shopping_trip"]
+    # Fast-path: voice_response skips the redundant 2nd LLM roundtrip
+    assert llm_step["n"] == 1
 
     # Turn was recorded into Genius SQLite memory automatically
     turns = db.list_events(kind="voice_turn")

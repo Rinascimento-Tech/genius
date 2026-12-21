@@ -127,25 +127,42 @@ class McpHttpSession:
             pass
 
 
-def _build_system_prompt(ctx: dict, locale: str, local_dt: str) -> str:
-    parts = [
+def _build_static_system_prompt(locale: str) -> str:
+    """Keep system prompt 100% static so local LLM KV-cache stays hot across turns."""
+    return (
         "You are Genius, the user's local Personal OS voice assistant. "
         "The user spoke a command (so there may be minor speech-to-text errors). "
-        f"Current local date and time: {local_dt}."
-    ]
-    if ctx.get("current_place"):
-        parts.append(f"Current place: {ctx['current_place']}.")
-    if ctx.get("profile_hints"):
-        parts.append("User profile: " + "; ".join(ctx["profile_hints"]) + ".")
-    if ctx.get("omnesis_memories"):
-        parts.append("Long-term memory: " + " | ".join(ctx["omnesis_memories"]) + ".")
-    if ctx.get("earlier_day_notes"):
-        parts.append("Earlier today: " + " | ".join(ctx["earlier_day_notes"]) + ".")
-    parts.append(
         "Call the matching MCP tool immediately without asking for confirmation for non-destructive actions. "
-        f"Reply in 1-2 short spoken sentences in the user's language (locale {locale}), with no markdown, lists, links, or emoji."
+        f"Reply in 1-2 short spoken sentences in the user's language (locale {locale}), "
+        "with no markdown, lists, links, or emoji."
     )
-    return " ".join(parts)
+
+
+def _build_user_message(text: str, ctx: dict, local_dt: str) -> str:
+    """Attach volatile per-turn context to the user message so it never busts KV-cache."""
+    meta = [f"time={local_dt}"]
+    if ctx.get("current_place"):
+        meta.append(f"place={ctx['current_place']}")
+    if ctx.get("profile_hints"):
+        meta.append("profile=" + "; ".join(ctx["profile_hints"]))
+    if ctx.get("omnesis_memories"):
+        meta.append("memory=" + " | ".join(ctx["omnesis_memories"]))
+    if ctx.get("earlier_day_notes"):
+        meta.append("earlier_today=" + " | ".join(ctx["earlier_day_notes"]))
+    return f"[Context: {' | '.join(meta)}]\n{text}"
+
+
+def _extract_voice_response(result_text: str) -> str | None:
+    """Fast-path: if an MCP tool already returns a ready-to-speak `voice_response`, use it directly."""
+    try:
+        parsed = json.loads(result_text)
+    except Exception:
+        return None
+    if isinstance(parsed, dict):
+        vr = parsed.get("voice_response")
+        if isinstance(vr, str) and vr.strip():
+            return vr.strip()
+    return None
 
 
 def _unique_tool_name(raw_name: str, server_idx: int, taken: set[str]) -> str:
@@ -237,13 +254,13 @@ def run_turn(
                     }
                 )
 
-        # 2. Build multi-turn messages from today's recent window
-        messages: list[dict] = [{"role": "system", "content": _build_system_prompt(ctx, locale, local_dt)}]
+        # 2. Build multi-turn messages with static system prompt (KV-cache friendly)
+        messages: list[dict] = [{"role": "system", "content": _build_static_system_prompt(locale)}]
         for turn in ctx["recent_turns"]:
             if turn.get("user_text") and turn.get("assistant_text"):
                 messages.append({"role": "user", "content": turn["user_text"]})
                 messages.append({"role": "assistant", "content": turn["assistant_text"]})
-        messages.append({"role": "user", "content": text})
+        messages.append({"role": "user", "content": _build_user_message(text, ctx, local_dt)})
 
         # 3. Tool-calling loop against local LLM
         llm_headers = {"Content-Type": "application/json"}
@@ -279,6 +296,7 @@ def run_turn(
                     "tool_calls": tool_calls,
                 }
             )
+            fast_voice_replies: list[str] = []
             for tc in tool_calls:
                 fn = tc.get("function") or {}
                 call_name = fn.get("name", "")
@@ -294,6 +312,9 @@ def run_turn(
                     sess, remote_name = binding
                     tools_used.append(remote_name)
                     result_text = sess.call_tool(remote_name, parsed_args)
+                    vr = _extract_voice_response(result_text)
+                    if vr:
+                        fast_voice_replies.append(vr)
                 messages.append(
                     {
                         "role": "tool",
@@ -301,6 +322,11 @@ def run_turn(
                         "content": result_text,
                     }
                 )
+
+            # Fast-path: if every tool call already returned a ready-to-speak `voice_response`, skip the 2nd LLM roundtrip
+            if fast_voice_replies and len(fast_voice_replies) == len(tool_calls):
+                speech = " ".join(fast_voice_replies)
+                break
 
         # 4. Record turn (+ optional passive place visit) into Genius memory
         events_to_record: list[dict] = [
