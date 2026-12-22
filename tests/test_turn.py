@@ -7,7 +7,7 @@ import httpx
 
 from genius.db import GeniusDB
 from genius.engine import GeniusEngine
-from genius.turn import ToolRegistryCache, run_turn
+from genius.turn import ToolRegistryCache, run_audio_turn, run_turn
 
 
 def test_run_turn_orchestrates_mcp_tool_and_records_memory(tmp_path: Path):
@@ -261,3 +261,63 @@ def test_fast_path_and_tool_cache_for_home_assistant(tmp_path: Path):
     assert counts["tools_list"] == 1  # served from cache!
     assert counts["llm"] == 1  # only 1 LLM roundtrip (post-action fast-path skipped the 2nd!)
     assert counts["llm_tool_count"] == 5  # pruned from 16 tools to HA_LIGHT_SWITCH_TOOLS
+
+
+
+def test_run_audio_turn_transcribes_and_executes_fast_path(tmp_path: Path):
+    db = GeniusDB(tmp_path / "audio_turn.db")
+    db.upsert_service(
+        service_id="ha-mcp",
+        name="Home Assistant",
+        url="https://ha.local/api/mcp",
+        domains=["home"],
+        places=["Casa"],
+    )
+    engine = GeniusEngine(db)
+    cache = ToolRegistryCache(ttl_seconds=300.0)
+    stt_calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "http://whisper.local:8080/v1/audio/transcriptions":
+            stt_calls["n"] += 1
+            return httpx.Response(200, json={"text": "Spegni la luce in ufficio."})
+        if str(request.url) == "https://ha.local/api/mcp":
+            if request.method == "DELETE":
+                return httpx.Response(200)
+            body = json.loads(request.content.decode())
+            method = body.get("method")
+            if method == "initialize":
+                return httpx.Response(200, headers={"Mcp-Session-Id": "ha-2"}, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+            if method == "notifications/initialized":
+                return httpx.Response(202)
+            if method == "tools/list":
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _fake_ha_tools()}})
+            if method == "tools/call":
+                tname = body["params"]["name"]
+                if tname == "homeassistant__GetLiveContext":
+                    return httpx.Response(
+                        200,
+                        json={"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": '{"result": "- names: Office\\n  areas: ufficio"}'}]}},
+                    )
+                if tname == "intent__HassTurnOff":
+                    return httpx.Response(
+                        200,
+                        json={"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": '{"success": true}'}]}},
+                    )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    res = run_audio_turn(
+        engine,
+        audio_bytes=b"RIFF\x00\x00\x00\x00WAVE",
+        current_place="Casa",
+        stt_url="http://whisper.local:8080",
+        llm_url="https://llm.local/v1",
+        http_client=client,
+        tool_cache=cache,
+    )
+    assert stt_calls["n"] == 1
+    assert res["text"] == "Spegni la luce in ufficio."
+    assert res["speech"] == "Ho spento la luce in ufficio."
+    assert res["fast_path"] is True
+    assert "timing_ms" in res and res["timing_ms"]["total"] >= 0

@@ -471,6 +471,125 @@ def _llm_endpoint(base_url: str) -> str:
     return u.removesuffix("/v1") + "/v1/chat/completions"
 
 
+def _stt_endpoint(base_url: str) -> str:
+    u = base_url.strip().rstrip("/")
+    if u.endswith("/audio/transcriptions") or u.endswith("/inference"):
+        return u
+    return u.removesuffix("/v1") + "/v1/audio/transcriptions"
+
+
+def transcribe_audio(
+    audio_bytes: bytes,
+    *,
+    locale: str = "it-IT",
+    stt_url: str | None = None,
+    stt_model: str | None = None,
+    stt_api_key: str | None = None,
+    http_client: httpx.Client | None = None,
+) -> str:
+    """Transcribe WAV audio bytes through a local Whisper-compatible HTTP server."""
+    raw_url = (stt_url if stt_url is not None else os.environ.get("GENIUS_STT_URL", "")).strip()
+    if not raw_url:
+        raise ValueError("GENIUS_STT_URL is not configured")
+    endpoint = _stt_endpoint(raw_url)
+    model = (stt_model if stt_model is not None else os.environ.get("GENIUS_STT_MODEL", "whisper-1")).strip() or "whisper-1"
+    api_key = (stt_api_key if stt_api_key is not None else os.environ.get("GENIUS_STT_API_KEY", "")).strip() or None
+    language = locale.split("-")[0].split("_")[0].strip().lower() or "it"
+
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    own_client = http_client is None
+    client = http_client or httpx.Client(timeout=httpx.Timeout(30.0, connect=5.0))
+    try:
+        resp = client.post(
+            endpoint,
+            headers=headers,
+            files={"file": ("command.wav", audio_bytes, "audio/wav")},
+            data={"model": model, "language": language, "temperature": "0.0", "response_format": "json"},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict):
+            return str(data.get("text") or "").strip()
+        return ""
+    finally:
+        if own_client:
+            client.close()
+
+
+def run_audio_turn(
+    engine: GeniusEngine,
+    *,
+    audio_bytes: bytes,
+    device_id: str = "unknown",
+    device_kind: str = "mobile",
+    locale: str = "it-IT",
+    current_place: str | None = None,
+    wifi_ssid: str | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    tz_offset_minutes: int = 0,
+    stt_url: str | None = None,
+    stt_model: str | None = None,
+    stt_api_key: str | None = None,
+    llm_url: str | None = None,
+    llm_model: str | None = None,
+    llm_api_key: str | None = None,
+    http_client: httpx.Client | None = None,
+    tool_cache: ToolRegistryCache | None = None,
+) -> dict:
+    """Single-hop voice turn inside Genius: WAV -> local Whisper STT -> run_turn() -> spoken reply."""
+    t_total = time.perf_counter()
+    t_stt = time.perf_counter()
+    text = transcribe_audio(
+        audio_bytes,
+        locale=locale,
+        stt_url=stt_url,
+        stt_model=stt_model,
+        stt_api_key=stt_api_key,
+        http_client=http_client,
+    )
+    stt_ms = int((time.perf_counter() - t_stt) * 1000)
+
+    if not text:
+        total_ms = int((time.perf_counter() - t_total) * 1000)
+        return {
+            "text": "",
+            "speech": "",
+            "place": current_place,
+            "services_queried": [],
+            "tools_used": [],
+            "fast_path": False,
+            "timing_ms": {"stt": stt_ms, "turn": 0, "total": total_ms},
+        }
+
+    t_turn = time.perf_counter()
+    res = run_turn(
+        engine,
+        text=text,
+        device_id=device_id,
+        device_kind=device_kind,
+        locale=locale,
+        current_place=current_place,
+        wifi_ssid=wifi_ssid,
+        latitude=latitude,
+        longitude=longitude,
+        tz_offset_minutes=tz_offset_minutes,
+        llm_url=llm_url,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        http_client=http_client,
+        tool_cache=tool_cache,
+    )
+    turn_ms = int((time.perf_counter() - t_turn) * 1000)
+    total_ms = int((time.perf_counter() - t_total) * 1000)
+    res["text"] = text
+    res["timing_ms"] = {"stt": stt_ms, "turn": turn_ms, "total": total_ms}
+    return res
+
+
 def _record_turn_events(
     engine: GeniusEngine,
     *,

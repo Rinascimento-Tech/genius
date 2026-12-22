@@ -19,7 +19,9 @@ from starlette.routing import Mount, Route
 from .db import DEFAULT_DB_PATH, GeniusDB
 from .engine import GeniusEngine
 from .omnesis import OmnesisBridge
-from .turn import ToolRegistryCache, run_turn
+from .turn import ToolRegistryCache, run_audio_turn, run_turn
+
+MAX_AUDIO_BYTES = 5 * 1024 * 1024  # 5 MiB (~2.5 minutes of 16 kHz mono PCM)
 
 
 def _parse_tz_offset(raw: object) -> int:
@@ -273,6 +275,43 @@ def create_app(db_path: Path | str | None = None, omnesis: OmnesisBridge | None 
         except Exception as exc:
             return JSONResponse({"error": f"turn failed: {type(exc).__name__}"}, status_code=502)
 
+    async def post_audio_turn(request: Request) -> JSONResponse:
+        audio_bytes = await request.body()
+        if not audio_bytes:
+            return JSONResponse({"error": "empty audio body"}, status_code=400)
+        if len(audio_bytes) > MAX_AUDIO_BYTES:
+            return JSONResponse({"error": "audio payload too large"}, status_code=413)
+        h = request.headers
+        try:
+            lat = _parse_opt_float(h.get("x-genius-latitude"), "x-genius-latitude")
+            lon = _parse_opt_float(h.get("x-genius-longitude"), "x-genius-longitude")
+            tz_offset = _parse_tz_offset(h.get("x-genius-tz-offset"))
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
+            res = await anyio.to_thread.run_sync(
+                functools.partial(
+                    run_audio_turn,
+                    engine,
+                    audio_bytes=audio_bytes,
+                    device_id=h.get("x-genius-device-id") or "unknown",
+                    device_kind=h.get("x-genius-device-kind") or "mobile",
+                    locale=h.get("x-genius-locale") or "it-IT",
+                    current_place=h.get("x-genius-place") or None,
+                    wifi_ssid=h.get("x-genius-wifi-ssid") or None,
+                    latitude=lat,
+                    longitude=lon,
+                    tz_offset_minutes=tz_offset,
+                    http_client=http_holder["client"],
+                    tool_cache=tool_cache,
+                )
+            )
+            return JSONResponse(res)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"error": f"audio turn failed: {type(exc).__name__}"}, status_code=502)
+
     async def export_ep(_: Request) -> JSONResponse:
         return JSONResponse(engine.export_all())
 
@@ -295,6 +334,7 @@ def create_app(db_path: Path | str | None = None, omnesis: OmnesisBridge | None 
         Route("/genius/events", post_events, methods=["POST"]),
         Route("/genius/context", get_context_ep, methods=["GET"]),
         Route("/genius/turn", post_turn, methods=["POST"]),
+        Route("/genius/audio-turn", post_audio_turn, methods=["POST"]),
         Route("/genius/distill", post_distill, methods=["POST"]),
         Route("/genius/places", places_ep, methods=["GET", "POST"]),
         Route("/genius/services", services_ep, methods=["GET", "POST"]),
