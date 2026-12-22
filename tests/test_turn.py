@@ -7,7 +7,7 @@ import httpx
 
 from genius.db import GeniusDB
 from genius.engine import GeniusEngine
-from genius.turn import ToolRegistryCache, run_audio_turn, run_turn
+from genius.turn import ToolRegistryCache, _try_parse_fast_light_command, run_audio_turn, run_turn
 
 
 def test_run_turn_orchestrates_mcp_tool_and_records_memory(tmp_path: Path):
@@ -321,3 +321,121 @@ def test_run_audio_turn_transcribes_and_executes_fast_path(tmp_path: Path):
     assert res["speech"] == "Ho spento la luce in ufficio."
     assert res["fast_path"] is True
     assert "timing_ms" in res and res["timing_ms"]["total"] >= 0
+
+
+def test_fast_light_command_italian_articulated_prepositions():
+    areas = ["ufficio", "cucina", "studio", "ingresso", "bagno", "camera da letto"]
+    tools = {"intent__HassTurnOff", "intent__HassTurnOn"}
+
+    cases = [
+        ("spegni la luce dell'ufficio", "intent__HassTurnOff", "ufficio"),
+        ("Spegni le luci dell’ufficio.", "intent__HassTurnOff", "ufficio"),
+        ("accendi la luce della cucina", "intent__HassTurnOn", "cucina"),
+        ("spegni la luce nello studio", "intent__HassTurnOff", "studio"),
+        ("accendi la luce nell'ingresso", "intent__HassTurnOn", "ingresso"),
+        ("spegni le luci all'ingresso", "intent__HassTurnOff", "ingresso"),
+        ("spegni la luce del bagno", "intent__HassTurnOff", "bagno"),
+        ("spegni la luce nella camera da letto", "intent__HassTurnOff", "camera da letto"),
+        ("accendi la luce in ufficio", "intent__HassTurnOn", "ufficio"),
+    ]
+    for phrase, expected_tool, expected_area in cases:
+        parsed = _try_parse_fast_light_command(phrase, areas, tools)
+        assert parsed is not None, f"Failed to parse: {phrase!r}"
+        tool_name, args, _reply = parsed
+        assert tool_name == expected_tool
+        assert args == {"area": expected_area, "domain": ["light"]}
+
+
+def test_recent_turns_stay_in_user_context_not_toolless_assistant_history(tmp_path: Path):
+    db = GeniusDB(tmp_path / "history.db")
+    db.upsert_service(
+        service_id="ha-mcp",
+        name="Home Assistant",
+        url="https://ha.local/api/mcp",
+        domains=["home"],
+        places=["Casa"],
+    )
+    engine = GeniusEngine(db)
+    # Seed a prior fast-path turn (no tool calls stored in history)
+    engine.ingest_events(
+        [
+            {
+                "event_id": "turn-prev",
+                "kind": "voice_turn",
+                "device_id": "manent-android",
+                "place": "Casa",
+                "payload": {
+                    "user_text": "spegni la luce in ufficio",
+                    "assistant_text": "Ho spento la luce in ufficio.",
+                },
+            }
+        ]
+    )
+
+    seen_messages: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://ha.local/api/mcp":
+            if request.method == "DELETE":
+                return httpx.Response(200)
+            body = json.loads(request.content.decode())
+            method = body.get("method")
+            if method == "initialize":
+                return httpx.Response(200, headers={"Mcp-Session-Id": "ha-3"}, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+            if method == "notifications/initialized":
+                return httpx.Response(202)
+            if method == "tools/list":
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _fake_ha_tools()}})
+            if method == "tools/call":
+                tname = body["params"]["name"]
+                if tname == "homeassistant__GetLiveContext":
+                    return httpx.Response(
+                        200,
+                        json={"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": '{"result": "- names: Living\\n  areas: salotto"}'}]}},
+                    )
+                if tname == "light__HassLightSet":
+                    return httpx.Response(
+                        200,
+                        json={"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": '{"success": true}'}]}},
+                    )
+        if str(request.url) == "https://llm.local/v1/chat/completions":
+            body = json.loads(request.content.decode())
+            seen_messages.extend(body["messages"])
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "light__HassLightSet",
+                                            "arguments": '{"area":"salotto","brightness":50}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    res = run_turn(
+        engine,
+        text="Metti la luce in salotto al 50 percento",
+        current_place="Casa",
+        llm_url="https://llm.local/v1",
+        llm_model="test-model",
+        http_client=client,
+    )
+    assert res["tools_used"] == ["light__HassLightSet"]
+    assert [m["role"] for m in seen_messages] == ["system", "user"]
+    assert "recent_turns=" in seen_messages[1]["content"]
+    assert "Ho spento la luce in ufficio." in seen_messages[1]["content"]

@@ -78,7 +78,7 @@ _FAST_LIGHT_CMD_RE = re.compile(
     r"(spegni|accendi)\s+"
     r"(?:la\s+|le\s+|il\s+|lo\s+|i\s+|gli\s+)?"
     r"(luce|luci)\s+"
-    r"(?:in|nel|nella|nello|nei|nelle|del|della|dell['’]|dello|di|a|al|alla)\s*"
+    r"(?:(?:dell|nell|all)['’]\s*|(?:nella|nello|nelle|negli|della|dello|delle|degli|alla|allo|alle|agli|nel|nei|del|dei|in|di|al|ai|a)\s+)"
     r"([a-zA-ZàèéìòùÀÈÉÌÒÙ0-9\s'-]+?)"
     r"(?:\s+(?:per\s+favore|per\s+piacere|grazie))?[.!?]*$",
     re.IGNORECASE,
@@ -433,6 +433,7 @@ def _build_static_system_prompt(locale: str) -> str:
         "The user spoke a command (so there may be minor speech-to-text errors). "
         "Call the matching MCP tool immediately without asking for confirmation for non-destructive actions. "
         "Never assume a service is unavailable based on earlier turns: always invoke the relevant tool for the current request. "
+        "Never claim you performed an action (like turning a light or device on/off) unless you actually called the corresponding tool in this turn and it succeeded. "
         f"Reply in 1-2 short spoken sentences in the user's language (locale {locale}), "
         "with no markdown, lists, links, or emoji."
     )
@@ -451,6 +452,13 @@ def _build_user_message(text: str, ctx: dict, local_dt: str, known_areas: list[s
         meta.append("memory=" + " | ".join(ctx["omnesis_memories"]))
     if ctx.get("earlier_day_notes"):
         meta.append("earlier_today=" + " | ".join(ctx["earlier_day_notes"]))
+    recent = [
+        f"U: {t['user_text']} -> A: {t['assistant_text']}"
+        for t in (ctx.get("recent_turns") or [])
+        if t.get("user_text") and t.get("assistant_text")
+    ]
+    if recent:
+        meta.append("recent_turns=" + " ; ".join(recent))
     return f"[Context: {' | '.join(meta)}]\n{text}"
 
 
@@ -773,13 +781,12 @@ def run_turn(
                         "fast_path": True,
                     }
 
-        # 3. Build multi-turn messages with static system prompt (KV-cache friendly)
-        messages: list[dict] = [{"role": "system", "content": _build_static_system_prompt(locale)}]
-        for turn in ctx["recent_turns"]:
-            if turn.get("user_text") and turn.get("assistant_text"):
-                messages.append({"role": "user", "content": turn["user_text"]})
-                messages.append({"role": "assistant", "content": turn["assistant_text"]})
-        messages.append({"role": "user", "content": _build_user_message(text, ctx, local_dt, known_areas or None)})
+        # 3. Build single-turn messages with static system prompt (KV-cache friendly,
+        # and avoids tool-less assistant history causing in-context tool-call skipping)
+        messages: list[dict] = [
+            {"role": "system", "content": _build_static_system_prompt(locale)},
+            {"role": "user", "content": _build_user_message(text, ctx, local_dt, known_areas or None)},
+        ]
 
         # 4. Tool-calling loop against local LLM
         llm_headers = {"Content-Type": "application/json"}
