@@ -95,7 +95,7 @@ def lookup_osm_name(latitude: float, longitude: float, *, timeout_s: float = 5.0
     )
     req = urllib.request.Request(
         f"https://nominatim.openstreetmap.org/reverse?{params}",
-        headers={"User-Agent": "GeniusOS/0.1 (https://rinascimento-tech.it)", "Accept": "application/json"},
+        headers={"User-Agent": "GeniusOS/0.1 (https://rinascimento-digitale.org)", "Accept": "application/json"},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
